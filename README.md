@@ -63,8 +63,6 @@ You can find these settings in `src/config/algs/mappo.yaml` (`rmappo.yaml` is an
 
 ## 📚 Citation
 
-If you find this code useful, please cite the original MAPPO paper and the EPyMARL framework:
-
 **MAPPO (The Surprising Effectiveness of PPO in Multi-Agent Games):**
 ```bibtex
 @article{yu2022surprising,
