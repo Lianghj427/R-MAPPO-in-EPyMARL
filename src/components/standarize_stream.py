@@ -1,13 +1,82 @@
 import torch
 import torch.nn as nn
+import numpy as np
 from typing import Tuple
 
-class RunningMeanStd(object):
+
+class ValueNorm(nn.Module):
+    """Debiased EMA value normalization (on-policy ValueNorm)."""
+    def __init__(
+        self,
+        input_shape: Tuple[int, ...] = (1,),
+        beta: float = 0.99999,
+        epsilon: float = 1e-5,
+        device: str = "cpu",
+    ):
+        super(ValueNorm, self).__init__()
+        self.input_shape = input_shape
+        self.beta = beta
+        self.epsilon = epsilon
+
+        self.running_mean = nn.Parameter(
+            torch.zeros(input_shape, dtype=torch.float32, device=device),
+            requires_grad=False,
+        )
+        self.running_mean_sq = nn.Parameter(
+            torch.zeros(input_shape, dtype=torch.float32, device=device),
+            requires_grad=False,
+        )
+        self.debiasing_term = nn.Parameter(
+            torch.tensor(0.0, dtype=torch.float32, device=device),
+            requires_grad=False,
+        )
+
+    def reset_parameters(self):
+        self.running_mean.zero_()
+        self.running_mean_sq.zero_()
+        self.debiasing_term.zero_()
+
+    def running_mean_var(self):
+        debiased_mean = self.running_mean / self.debiasing_term.clamp(min=self.epsilon)
+        debiased_mean_sq = self.running_mean_sq / self.debiasing_term.clamp(min=self.epsilon)
+        debiased_var = (debiased_mean_sq - debiased_mean ** 2).clamp(min=1e-2)
+        return debiased_mean, debiased_var
+
+    @torch.no_grad()
+    def update(self, input_vector):
+        if isinstance(input_vector, np.ndarray):
+            input_vector = torch.from_numpy(input_vector)
+        input_vector = input_vector.float()
+
+        batch_mean = input_vector.mean()
+        batch_sq_mean = (input_vector ** 2).mean()
+
+        weight = self.beta
+
+        self.running_mean.mul_(weight).add_(batch_mean * (1.0 - weight))
+        self.running_mean_sq.mul_(weight).add_(batch_sq_mean * (1.0 - weight))
+        self.debiasing_term.mul_(weight).add_(1.0 * (1.0 - weight))
+
+    def normalize(self, input_vector):
+        if isinstance(input_vector, np.ndarray):
+            input_vector = torch.from_numpy(input_vector)
+        input_vector = input_vector.float()
+
+        mean, var = self.running_mean_var()
+        return (input_vector - mean) / torch.sqrt(var)
+
+    def denormalize(self, input_vector):
+        if isinstance(input_vector, np.ndarray):
+            input_vector = torch.from_numpy(input_vector)
+        input_vector = input_vector.float()
+
+        mean, var = self.running_mean_var()
+        return input_vector * torch.sqrt(var) + mean
+
+
+class RunningMeanStd:
+    """Welford running statistics, retained for compatibility."""
     def __init__(self, epsilon: float = 1e-4, shape: Tuple[int, ...] = (), device="cpu"):
-        """
-        Calculates the running mean and standard deviation of a data stream.
-        https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance#Parallel_algorithm
-        """
         self.mean = torch.zeros(shape, dtype=torch.float32, device=device)
         self.var = torch.ones(shape, dtype=torch.float32, device=device)
         self.count = epsilon
@@ -15,44 +84,24 @@ class RunningMeanStd(object):
         self.device = device
 
     def update(self, arr, mask=None):
-        """
-        arr: [Batch, Time, Agent, 1] 或 [Batch*Time*Agent, 1]
-        mask: [Batch, Time, Agent, 1] 或 [Batch*Time*Agent, 1]，也就是 alive_mask 或 filled_mask
-        """
-        # 1. 统一转为 Tensor
         if not isinstance(arr, torch.Tensor):
             arr = torch.tensor(arr, dtype=torch.float32, device=self.device)
-            
-        # 2. 展平数据 [N, Features]
         batch = arr.reshape(-1, arr.shape[-1])
-        
-        # 3. [关键修改] 应用 Mask 筛选
         if mask is not None:
             if not isinstance(mask, torch.Tensor):
                 mask = torch.tensor(mask, dtype=torch.float32, device=self.device)
-            
-            # 展平 Mask: [N, 1] -> [N]
             mask = mask.reshape(-1)
-            
-            # 只保留 Mask > 0.5 (即为 1) 的有效数据
-            # bool indexing: batch[indices] 会选出有效行
             batch = batch[mask > 0.5]
-            
-        # 4. 如果筛选后没数据了（极少见），直接返回
         if batch.shape[0] < 1:
             return
-
-        # 5. 计算当前有效 Batch 的统计量
         batch_mean = torch.mean(batch, dim=0)
         batch_var = torch.var(batch, dim=0)
         batch_count = batch.shape[0]
-        
         self.update_from_moments(batch_mean, batch_var, batch_count)
 
     def update_from_moments(self, batch_mean, batch_var, batch_count: int):
         delta = batch_mean - self.mean
         tot_count = self.count + batch_count
-
         new_mean = self.mean + delta * batch_count / tot_count
         m_a = self.var * self.count
         m_b = batch_var * batch_count
@@ -65,9 +114,7 @@ class RunningMeanStd(object):
             / (self.count + batch_count)
         )
         new_var = m_2 / (self.count + batch_count)
-
         new_count = batch_count + self.count
-
         self.mean = new_mean
         self.var = new_var
         self.count = new_count
@@ -75,11 +122,9 @@ class RunningMeanStd(object):
     def normalize(self, batch):
         if not isinstance(batch, torch.Tensor):
             batch = torch.tensor(batch, dtype=torch.float32, device=self.device)
-            
         return (batch - self.mean) / torch.sqrt(self.var + self.epsilon)
 
     def denormalize(self, batch):
         if not isinstance(batch, torch.Tensor):
             batch = torch.tensor(batch, dtype=torch.float32, device=self.device)
-
         return batch * torch.sqrt(self.var + self.epsilon) + self.mean

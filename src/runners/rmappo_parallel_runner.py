@@ -5,6 +5,8 @@ from components.episode_buffer import EpisodeBatch
 from multiprocessing import Pipe, Process
 import numpy as np
 import multiprocessing as mp
+from .parallel_worker import close_workers, get_env_worker_timeout, recv_worker, run_env_worker
+
 
 class ParallelRunner:
 
@@ -12,18 +14,15 @@ class ParallelRunner:
         self.args = args
         self.logger = logger
         self.batch_size = self.args.batch_size_run
+        self.env_worker_timeout = get_env_worker_timeout(self.args)
 
-        # Make subprocesses for the envs
         self.parent_conns, self.worker_conns = zip(*[Pipe() for _ in range(self.batch_size)])
 
         if self.args.env == 'sc2_v2':
             register_smacv2()
-        else:
-            raise NotImplementedError
 
         env_fn = env_REGISTRY[self.args.env]
 
-        # set different seed for each env
         env_args = [self.args.env_args.copy() for _ in range(self.batch_size)]
         for i in range(self.batch_size):
             env_args[i]["seed"] += i
@@ -42,7 +41,7 @@ class ParallelRunner:
             p.start()
 
         self.parent_conns[0].send(("get_env_info", None))
-        self.env_info = self.parent_conns[0].recv()
+        self.env_info = self._recv(0, "get_env_info")
         self.episode_limit = self.env_info["episode_limit"]
 
         self.t = 0
@@ -67,17 +66,24 @@ class ParallelRunner:
     def get_env_info(self):
         return self.env_info
 
+    def _recv(self, worker_id, operation):
+        try:
+            return recv_worker(
+                self.parent_conns[worker_id], self.ps[worker_id],
+                self.env_worker_timeout, worker_id, operation)
+        except Exception:
+            close_workers(self.parent_conns, self.ps)
+            raise
+
     def save_replay(self):
         pass
 
     def close_env(self):
-        for parent_conn in self.parent_conns:
-            parent_conn.send(("close", None))
+        close_workers(self.parent_conns, self.ps)
 
     def reset(self):
         self.batch = self.new_batch()
 
-        # Reset the envs
         for parent_conn in self.parent_conns:
             parent_conn.send(("reset", None))
 
@@ -87,9 +93,8 @@ class ParallelRunner:
             "obs": [],
             "alive_agents": []
         }
-        # Get the obs, state and avail_actions back
-        for parent_conn in self.parent_conns:
-            data = parent_conn.recv()
+        for worker_id, _ in enumerate(self.parent_conns):
+            data = self._recv(worker_id, "reset")
             pre_transition_data["state"].append(data["state"])
             pre_transition_data["avail_actions"].append(data["avail_actions"])
             pre_transition_data["obs"].append(data["obs"])
@@ -109,49 +114,36 @@ class ParallelRunner:
         self.mac.init_hidden(batch_size=self.batch_size)
         terminated = [False for _ in range(self.batch_size)]
         envs_not_terminated = [b_idx for b_idx, termed in enumerate(terminated) if not termed]
-        final_env_infos = []  # may store extra stats like battle won. this is filled in ORDER OF TERMINATION
+        final_env_infos = []
         
-        save_probs = getattr(self.args, "save_probs", False)
         while True:
 
-            # Pass the entire batch of experiences up till now to the agents
-            # Receive the actions for each agent at this timestep in a batch for each un-terminated env
-            if save_probs:
-                actions, probs = self.mac.select_actions(self.batch, t_ep=self.t, t_env=self.t_env, bs=envs_not_terminated, test_mode=test_mode)
-            else:
-                actions = self.mac.select_actions(self.batch, t_ep=self.t, t_env=self.t_env, bs=envs_not_terminated, test_mode=test_mode)
+            actions = self.mac.select_actions(self.batch, t_ep=self.t, t_env=self.t_env, bs=envs_not_terminated, test_mode=test_mode)
                 
             cpu_actions = actions.to("cpu").numpy()
 
-            # Update the actions taken
             actions_chosen = {
                 "actions": actions.unsqueeze(1).to("cpu"),
             }
-            if save_probs:
-                actions_chosen["probs"] = probs.unsqueeze(1).to("cpu")
             
             self.batch.update(actions_chosen, bs=envs_not_terminated, ts=self.t, mark_filled=False)
 
-            # Send actions to each env
             action_idx = 0
             for idx, parent_conn in enumerate(self.parent_conns):
-                if idx in envs_not_terminated: # We produced actions for this env
-                    if not terminated[idx]: # Only send the actions to the env if it hasn't terminated
+                if idx in envs_not_terminated:
+                    if not terminated[idx]:
                         parent_conn.send(("step", cpu_actions[action_idx]))
-                    action_idx += 1 # actions is not a list over every env
+                    action_idx += 1
 
-            # Update envs_not_terminated
             envs_not_terminated = [b_idx for b_idx, termed in enumerate(terminated) if not termed]
             all_terminated = all(terminated)
             if all_terminated:
                 break
 
-            # Post step data we will insert for the current timestep
             post_transition_data = {
-                "reward": [],
+                "true_reward": [],
                 "terminated": []
             }
-            # Data for the next step we will insert in order to select an action
             pre_transition_data = {
                 "state": [],
                 "avail_actions": [],
@@ -159,14 +151,12 @@ class ParallelRunner:
                 "alive_agents": []
             }
 
-            # Receive data back for each unterminated env
             for idx, parent_conn in enumerate(self.parent_conns):
                 if not terminated[idx]:
-                    data = parent_conn.recv()
-                    # Remaining data for this current timestep
-                    post_transition_data["reward"].append((data["reward"],))
+                    data = self._recv(idx, "step")
+                    post_transition_data["true_reward"].append((data["true_reward"],))
 
-                    episode_returns[idx] += data["reward"]
+                    episode_returns[idx] += data["true_reward"]
                     episode_lengths[idx] += 1
                     if not test_mode:
                         self.env_steps_this_run += 1
@@ -179,31 +169,26 @@ class ParallelRunner:
                     terminated[idx] = data["terminated"]
                     post_transition_data["terminated"].append((env_terminated,))
 
-                    # Data for the next timestep needed to select an action
                     pre_transition_data["state"].append(data["state"])
                     pre_transition_data["avail_actions"].append(data["avail_actions"])
                     pre_transition_data["obs"].append(data["obs"])
                     pre_transition_data["alive_agents"].append(data["alive_agents"])
 
-            # Add post_transiton data into the batch
             self.batch.update(post_transition_data, bs=envs_not_terminated, ts=self.t, mark_filled=False)
 
-            # Move onto the next timestep
             self.t += 1
 
-            # Add the pre-transition data
             self.batch.update(pre_transition_data, bs=envs_not_terminated, ts=self.t, mark_filled=True)
 
         if not test_mode:
             self.t_env += self.env_steps_this_run
 
-        # Get stats back for each env
         for parent_conn in self.parent_conns:
             parent_conn.send(("get_stats",None))
 
         env_stats = []
-        for parent_conn in self.parent_conns:
-            env_stat = parent_conn.recv()
+        for worker_id, _ in enumerate(self.parent_conns):
+            env_stat = self._recv(worker_id, "get_stats")
             env_stats.append(env_stat)
 
         cur_stats = self.test_stats if test_mode else self.train_stats
@@ -229,8 +214,8 @@ class ParallelRunner:
         return self.batch
 
     def _log(self, returns, stats, prefix):
-        self.logger.log_stat(prefix + "return_mean", np.mean(returns), self.t_env)
-        self.logger.log_stat(prefix + "return_std", np.std(returns), self.t_env)
+        self.logger.log_stat(prefix + "true_return_mean", np.mean(returns), self.t_env)
+        self.logger.log_stat(prefix + "true_return_std", np.std(returns), self.t_env)
         returns.clear()
 
         for k, v in stats.items():
@@ -240,54 +225,11 @@ class ParallelRunner:
 
 
 def env_worker(remote, env_fn):
-    # Make environment
-    env = env_fn.x()
-    while True:
-        cmd, data = remote.recv()
-        if cmd == "step":
-            actions = data
-            # Take a step in the environment
-            reward, terminated, env_info = env.step(actions)
-            # Return the observations, avail_actions and state to make the next action
-            state = env.get_state()
-            avail_actions = env.get_avail_actions()
-            obs = env.get_obs()
-            alive_agents = env.get_alive_agent()
-            remote.send({
-                # Data for the next timestep needed to pick an action
-                "state": state,
-                "avail_actions": avail_actions,
-                "obs": obs,
-                "alive_agents": alive_agents,
-                # Rest of the data for the current timestep
-                "reward": reward,
-                "terminated": terminated,
-                "info": env_info
-            })
-        elif cmd == "reset":
-            env.reset()
-            remote.send({
-                "state": env.get_state(),
-                "avail_actions": env.get_avail_actions(),
-                "obs": env.get_obs(),
-                "alive_agents": env.get_alive_agent()
-            })
-        elif cmd == "close":
-            env.close()
-            remote.close()
-            break
-        elif cmd == "get_env_info":
-            remote.send(env.get_env_info())
-        elif cmd == "get_stats":
-            remote.send(env.get_stats())
-        else:
-            raise NotImplementedError
+    run_env_worker(remote, env_fn, include_alive_agents=True)
 
 
 class CloudpickleWrapper():
-    """
-    Uses cloudpickle to serialize contents (otherwise multiprocessing tries to use pickle)
-    """
+    """Serialize environment factories for multiprocessing."""
     def __init__(self, x):
         self.x = x
     def __getstate__(self):

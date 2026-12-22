@@ -1,0 +1,62 @@
+
+action_selector: "soft_policies"
+mask_before_softmax: True
+
+runner: "rmappo_parallel"
+
+batch_size: &bs 32
+batch_size_run: 8
+num_mini_batch: 1
+
+run: "rmappo_run"
+lr: 0.0003
+critic_lr: 0.0003
+
+mac: "rmappo_mac"
+
+learner: "rmappo_learner"
+
+agent: "rmappo"
+rnn_hidden_dim: 64
+agent_output_type: "pi_logits"
+
+critic_type: "rcritic"
+critic_rnn: True
+critic_use_last_action: False
+critic_use_agent_id: False
+
+eps_clip: 0.2
+epochs: 5
+gain: 0.01
+data_chunk_length: 10
+entropy_coef: 0.005
+grad_norm_clip: 10.0
+
+buffer_size: *bs
+batch_size: *bs
+
+use_clipped_value_loss: True
+use_huber_loss: True
+huber_delta: 10.0
+
+tau: 0.95
+
+use_valuenorm: True
+value_loss_coef: 1.0
+
+use_orthogonal: True
+use_layer_norm: True
+use_feature_normalization: True
+layer_N: 1
+
+is_normalized_advantage: True
+
+use_policy_active_masks: True
+use_value_active_masks: True
+
+use_gae: True
+
+standardise_rewards: False
+
+
+name: "mappo"

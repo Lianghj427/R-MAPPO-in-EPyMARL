@@ -1,6 +1,7 @@
 import datetime
 import os
 import pprint
+import shutil
 import time
 import threading
 import torch as th
@@ -17,13 +18,11 @@ from components.transforms import OneHot
 
 def run(_run, _config, _log):
 
-    # check args sanity
     _config = args_sanity_check(_config, _log)
 
     args = SN(**_config)
     args.device = "cuda" if args.use_cuda else "cpu"
 
-    # setup loggers
     logger = Logger(_log)
 
     _log.info("Experiment Parameters:")
@@ -32,7 +31,6 @@ def run(_run, _config, _log):
                                        width=1)
     _log.info("\n\n" + experiment_params + "\n")
 
-    # configure tensorboard logger
     unique_token = "{}_{}".format(args.name + '_seed{}'.format(args.seed), datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S"))
     args.unique_token = unique_token
     if args.use_tensorboard:
@@ -40,13 +38,10 @@ def run(_run, _config, _log):
         tb_exp_direc = os.path.join(tb_logs_direc, "{}").format(unique_token)
         logger.setup_tb(tb_exp_direc)
 
-    # sacred is on by default
     logger.setup_sacred(_run)
 
-    # Run and train
     run_sequential(args=args, logger=logger)
 
-    # Clean up after finishing
     print("Exiting Main")
 
     print("Stopping all threads")
@@ -58,43 +53,74 @@ def run(_run, _config, _log):
 
     print("Exiting script")
 
-    # Making sure framework really exits
     os._exit(os.EX_OK)
 
 
 def evaluate_sequential(args, runner):
 
-    for _ in range(args.test_nepisode):
-        runner.run(test_mode=True)
+    save_replay = getattr(args, 'save_replay', False)
+    save_animation = getattr(args, 'save_animation', False)
+    is_smac = getattr(args, 'env', None) in {'sc2_v1', 'sc2_v2'}
 
-    if getattr(args, 'save_replay', False):
-        runner.save_replay()
-    elif getattr(args, 'save_animation', False):
+    # Evaluate all episodes to find the best one.
+    args.save_animation = False
+    best_ep, best_ret = 0, -float('inf')
+    best_battle_won = False
+    best_replay_data = None
+    for ep in range(args.test_nepisode):
+        runner.run(test_mode=True)
+        ret = float(runner.batch["true_reward"].sum())
+        runner.logger.log_stat("test_episode_return", ret, runner.t_env)
+        battle_won = bool(runner.last_env_info.get("battle_won", False))
+        if is_smac:
+            runner.logger.log_stat("test_battle_won", float(battle_won), runner.t_env)
+        if ret > best_ret:
+            best_ret, best_ep = ret, ep
+            best_battle_won = battle_won
+            if save_replay and is_smac:
+                best_replay_data = runner.get_replay_data()
+        if save_replay and is_smac and ep + 1 < args.test_nepisode:
+            runner.restart_env()
+
+    if save_replay:
+        runner.save_replay(best_replay_data)
+        if is_smac:
+            runner.logger.console_logger.info(
+                f"Saved best SMAC replay (ep {best_ep}, return {best_ret:.2f}, "
+                f"battle_won={int(best_battle_won)})")
+    elif save_animation:
+        # Replay the best episode with animation.
+        try:
+            runner.env.seed(getattr(args, 'env_args', {}).get("seed", getattr(args, 'seed', None)))
+        except Exception:
+            pass
+        for _ in range(best_ep):
+            runner.run(test_mode=True)
+        args.save_animation = True
+        runner.run(test_mode=True)
+        ckpt_name = os.path.basename(os.path.normpath(getattr(args, 'checkpoint_path', '')))
+        ckpt_name = '' if ckpt_name == '.' else ckpt_name
         save_path = os.path.join(
-            dirname(dirname(dirname(abspath(__file__)))),
-            "results/replay",
-            args.local_results_path, 
-            )
+            dirname(dirname(abspath(__file__))), "../results", "replay",
+            args.local_results_path, ckpt_name if ckpt_name else args.unique_token)
         if not os.path.exists(save_path):
             os.makedirs(save_path)
-        replay_direc = os.path.join(save_path, "{}").format(args.unique_token)
-        runner.save_animation(replay_direc)
+        runner.save_animation(save_path)
+        runner.logger.console_logger.info(
+            f"Best episode (ep {best_ep}, return {best_ret:.2f}) -> {os.path.join(save_path, 'episode.mp4')}")
 
     runner.close_env()
 
 def run_sequential(args, logger):
 
-    # Init runner so we can get env info
     runner = r_REGISTRY[args.runner](args=args, logger=logger)
 
-    # Set up schemes and groups here
     env_info = runner.get_env_info()
     args.n_agents = env_info["n_agents"]
     args.n_actions = env_info["n_actions"]
     args.state_shape = env_info["state_shape"]
     args.accumulated_episodes = getattr(args, "accumulated_episodes", None)
 
-    # Default/Base scheme
     scheme = {
         "state": {"vshape": env_info["state_shape"]},
         "obs": {"vshape": env_info["obs_shape"], "group": "agents"},
@@ -102,7 +128,7 @@ def run_sequential(args, logger):
         "alive_agents": {"vshape": (1,), "group": "agents", "dtype": th.int},
         "avail_actions": {"vshape": (env_info["n_actions"],), "group": "agents", "dtype": th.int},
         "probs": {"vshape": (env_info["n_actions"],), "group": "agents", "dtype": th.float},
-        "reward": {"vshape": (1,)},
+        "true_reward": {"vshape": (1,)},
         "terminated": {"vshape": (1,), "dtype": th.uint8},
     }
     groups = {
@@ -115,13 +141,10 @@ def run_sequential(args, logger):
     buffer = ReplayBuffer(scheme, groups, args.buffer_size, env_info["episode_limit"] + 1,
                           preprocess=preprocess,
                           device="cpu" if args.buffer_cpu_only else args.device)
-    # Setup multiagent controller here
     mac = mac_REGISTRY[args.mac](buffer.scheme, groups, args)
 
-    # Give runner the scheme
     runner.setup(scheme=scheme, groups=groups, preprocess=preprocess, mac=mac)
 
-    # Learner
     learner = le_REGISTRY[args.learner](mac, buffer.scheme, logger, args)
 
     if args.use_cuda:
@@ -136,18 +159,14 @@ def run_sequential(args, logger):
             logger.console_logger.info("Checkpoint directiory {} doesn't exist".format(args.checkpoint_path))
             return
 
-        # Go through all files in args.checkpoint_path
         for name in os.listdir(args.checkpoint_path):
             full_name = os.path.join(args.checkpoint_path, name)
-            # Check if they are dirs the names of which are numbers
             if os.path.isdir(full_name) and name.isdigit():
                 timesteps.append(int(name))
 
         if args.load_step == 0:
-            # choose the max timestep
             timestep_to_load = max(timesteps)
         else:
-            # choose the timestep closest to load_step
             timestep_to_load = min(timesteps, key=lambda x: abs(x - args.load_step))
 
         model_path = os.path.join(args.checkpoint_path, str(timestep_to_load))
@@ -160,7 +179,6 @@ def run_sequential(args, logger):
             evaluate_sequential(args, runner)
             return
 
-    # start training
     episode = 0
     last_test_T = -args.test_interval - 1
     last_log_T = 0
@@ -173,7 +191,6 @@ def run_sequential(args, logger):
 
     while runner.t_env <= args.t_max:
 
-        # Run for a whole episode at a time
 
         with th.no_grad():
             episode_batch = runner.run(test_mode=False)
@@ -186,7 +203,6 @@ def run_sequential(args, logger):
 
             episode_sample = buffer.sample(args.batch_size)
 
-            # Truncate batch to only filled timesteps
             max_ep_t = episode_sample.max_t_filled()
             episode_sample = episode_sample[:, :max_ep_t]
 
@@ -196,7 +212,10 @@ def run_sequential(args, logger):
             learner.train(episode_sample, runner.t_env, episode)
             del episode_sample
 
-        # Execute test runs once in a while
+            # Clear the on-policy buffer after each update.
+            buffer.buffer_index = 0
+            buffer.episodes_in_buffer = 0
+
         n_test_runs = max(1, args.test_nepisode // runner.batch_size)
         if (runner.t_env - last_test_T) / args.test_interval >= 1.0:
 
@@ -212,13 +231,17 @@ def run_sequential(args, logger):
         if args.save_model and (runner.t_env - model_save_time >= args.save_model_interval or model_save_time == 0):
             model_save_time = runner.t_env
             save_path = os.path.join(dirname(dirname(abspath(__file__))), "../results", "models", args.local_results_path, args.unique_token, str(runner.t_env))
-            #"results/models/{}".format(unique_token)
             os.makedirs(save_path, exist_ok=True)
             logger.console_logger.info("Saving models to {}".format(save_path))
 
-            # learner should handle saving/loading -- delegate actor save/load to mac,
-            # use appropriate filenames to do critics, optimizer states
             learner.save_models(save_path)
+
+            checkpoint_dir = os.path.dirname(save_path)
+            keep = getattr(args, "keep_checkpoints", 10)
+            saved = sorted([d for d in os.listdir(checkpoint_dir) if d.isdigit()], key=int)
+            for old in saved[:-keep]:
+                shutil.rmtree(os.path.join(checkpoint_dir, old))
+                logger.console_logger.info("Removed old checkpoint {}".format(old))
 
         episode += args.batch_size_run
 
@@ -233,8 +256,6 @@ def run_sequential(args, logger):
 
 def args_sanity_check(config, _log):
 
-    # set CUDA flags
-    # config["use_cuda"] = True # Use cuda whenever possible!
     if config["use_cuda"] and not th.cuda.is_available():
         config["use_cuda"] = False
         _log.warning("CUDA flag use_cuda was switched OFF automatically because no CUDA devices are available!")

@@ -24,7 +24,7 @@ Key modified and added files:
 * `src/learners/rmappo_learner.py`: **The Core Learner**. Implements the Data Chunking generator (`_generate_data_chunks`) and the PPO update loop with hidden state passing (`_ppo_update`).
 * `src/modules/critics/r_centralV.py`: A new Centralized Critic with RNN support.
 * `src/config/algs/rmappo.yaml`: Complete hyperparameter configuration aligned with the official MAPPO paper (e.g., `grad_norm_clip=10`, `use_valuenorm=True`).
-* `src/components/standarize_stream.py`: Fixed and enhanced `RunningMeanStd` to support `denormalize` operations.
+* `src/components/standarize_stream.py`: EMA-based `ValueNorm` for value target normalization.
 
 ## 🚀 Quick Start
 
@@ -38,24 +38,28 @@ pip install -r requirements.txt
 ```
 
 ### 2. Training
-Run experiments using the rmappo configuration. Below is an example running on the SMAC map `protoss_5_vs_5`:
+Run experiments using the MAPPO configuration. Below is an example running on the SMACv2 map `protoss_5_vs_5`:
 
 ```bash
-python src/main.py --alg-config=rmappo ---env-config=smac_v2/smacv2_configs/protoss_5_vs_5 --manual_seed=464 --cuda_id=0
+python src/main.py --alg-config=mappo --env-config=smac_v2/smacv2_configs/protoss_5_vs_5 --manual_seed=464 --cuda_id=0
 ```
 
 ## ⚙️ Key Hyperparameters
 
-You can find these settings in `src/config/algs/rmappo.yaml`:
+You can find these settings in `src/config/algs/mappo.yaml` (`rmappo.yaml` is an alias):
 
 | Parameter | Default | Description |
 | :--- | :--- | :--- |
 | `data_chunk_length` | 10 | The length of sequence chunks fed into the RNN. |
-| `mini_batch_size` | 32 | The mini-batch size for PPO updates (in terms of chunks). |
+| `num_mini_batch` | 1 | Number of recurrent mini-batches per PPO epoch. |
+| `batch_size_run` | 8 | Number of parallel environments. |
+| `batch_size` | 32 | Number of episodes collected before a PPO update. |
+| `critic_rnn` | True | Enable the GRU in the centralized critic. |
+| `lr` / `critic_lr` | 0.0003 | Actor and critic learning rates. |
 | `use_valuenorm` | True | Whether to use Value Normalization. |
 | `grad_norm_clip` | 10.0 | Gradient clipping threshold (MAPPO suggests a larger value). |
-| `entropy_coef` | 0.01 | Coefficient for entropy regularization. |
-| `epoch` | 15 | Number of PPO update epochs per rollout. |
+| `entropy_coef` | 0.005 | Coefficient for entropy regularization. |
+| `epochs` | 5 | Number of PPO update epochs per rollout. |
 
 ## 📚 Citation
 
